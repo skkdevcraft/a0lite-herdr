@@ -6,4 +6,4 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 
 [project.urls]
-Homepage = "https://github.com/<you>/a0lite-herdr"
+Homepage = "https://github.com/skkdevcraft/a0lite-herdr"
