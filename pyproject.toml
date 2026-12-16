@@ -1,0 +1,9 @@
+[project]
+name = "a0lite-herdr"
+version = "0.1.0"
+description = "Herdr integration for a0lite"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+
+[project.urls]
+Homepage = "https://github.com/<you>/a0lite-herdr"
