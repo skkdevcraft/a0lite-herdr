@@ -38,9 +38,10 @@ Ship an installable A0 Lite plugin from this repository that lets the top-level 
 ## Implementation Decisions
 
 ### Plugin shape and installation
-- The repository root is the installable A0 Lite plugin root, with a plugin manifest at the root and an extension under `extensions/`.
+- The repository root is the installable A0 Lite plugin root: `plugin.json` at the root, the extension module `extensions/herdr.py`, and the internal reporter library `reporter.py` at the root imported relatively by the extension (`from ..reporter import Reporter`).
 - Install source is `skkdevcraft/a0lite-herdr`; the plugin name is the lowercase-valid `skkdevcraft/a0lite_herdr` with title `Herdr`, version `0.1.0`, and an A0 Lite minimum version constraint.
 - The existing reporter remains an internal library module imported by the extension; no compatibility shim is provided for the old public import API.
+- Development-only files (`tests/`, `docs/`, `.scratch/`, `pyproject.toml`) stay in the repository but are not loaded by A0 Lite; a0lite imports only `extensions/*.py` and the modules they reach. The tests import the reporter directly with `from reporter import Reporter`.
 
 ### Activation and nested-session guard
 - Reporting is active only for an interactive, top-level A0 Lite session whose terminal is inside Herdr (Herdr environment marker, pane id, and Herdr binary path present).

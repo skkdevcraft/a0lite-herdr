@@ -7,3 +7,7 @@ license = { text = "MIT" }
 
 [project.urls]
 Homepage = "https://github.com/skkdevcraft/a0lite-herdr"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

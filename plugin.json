@@ -1,0 +1,7 @@
+{
+  "name": "skkdevcraft/a0lite_herdr",
+  "title": "Herdr",
+  "description": "Reports A0 Lite's state and resumable chat to Herdr panes",
+  "version": "0.1.0",
+  "a0lite": ">=0.16"
+}

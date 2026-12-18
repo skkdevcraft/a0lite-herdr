@@ -1,5 +1,5 @@
 import os
-from a0lite_herdr import Reporter
+from reporter import Reporter
 
 
 def test_noop_outside_herdr(monkeypatch):
