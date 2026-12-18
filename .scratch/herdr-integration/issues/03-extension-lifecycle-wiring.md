@@ -4,7 +4,7 @@
 
 **Blocked by:** 02 (Reporter session, resume validation, and nested-session guard).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Activation is limited to the top-level interactive terminal session inside Herdr; one-shot commands, piped runs, headless ACP/pipe sessions, nested sessions, and non-Herdr runs emit nothing.
 - [ ] Pre-session project trust dialog reports `blocked`, and if the interactive launch exits before reaching a session, the claimed pane is released on exit.

@@ -4,7 +4,7 @@
 
 **Blocked by:** 03 (Extension wiring for A0 Lite interactive session lifecycle).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Root `plugin.json` declares name `skkdevcraft/a0lite_herdr`, title `Herdr`, version `0.1.0`, description, and A0 Lite minimum version constraint; `extensions/herdr.py` imports the internal reporter via `from ..reporter import Reporter`.
 - [ ] No obsolete `a0lite_herdr` package or compatibility import shim remains; tests import the reporter directly with `from reporter import Reporter`.

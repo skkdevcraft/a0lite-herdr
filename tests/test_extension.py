@@ -1,6 +1,6 @@
 import asyncio
 
-from conftest import Box, herdr_env
+from support import Box, herdr_env
 
 
 def run(coro):
@@ -417,20 +417,19 @@ def test_hooks_are_nonblocking_and_never_raise(a0lite_factory):
     a0.shutdown(False)
 
     a0 = a0lite_factory(command="a0")
-    broken = a0.extension.reporter
+    a0.chat.meta["id"] = "chat123"
+    a0.chat.saved = True
 
     def fail(*args, **kwargs):
         raise RuntimeError("broken reporter")
 
-    broken.state = fail
-    broken.session = fail
-    broken.flush = fail
-    broken.close = fail
-    a0.chat.meta["id"] = "chat123"
-    a0.chat.saved = True
-
     async def scenario_broken():
         await a0.launch([])
+        broken = a0.reporter
+        broken.state = fail
+        broken.session = fail
+        broken.flush = fail
+        broken.close = fail
         await a0.start()
         async with a0.dialog("Blocked"):
             pass
@@ -440,3 +439,163 @@ def test_hooks_are_nonblocking_and_never_raise(a0lite_factory):
     run(scenario_broken())
     a0.shutdown(False)
     a0.shutdown(True)
+
+
+def test_clear_and_new_launches_report_like_bare_and_resume_sessions(a0lite_factory):
+    for argv in ([], ["resume", "chat123"], ["clear"], ["new"]):
+        a0 = a0lite_factory()
+        a0.chat.meta["id"] = "chat123"
+        a0.chat.saved = True
+
+        async def scenario():
+            await a0.launch(argv)
+            await a0.start()
+
+        run(scenario())
+        a0.wait_calls(2)
+        a0.shutdown(False)
+        calls = a0.calls
+        assert state_calls(calls) == [("idle", None)], argv
+        sessions = session_calls(calls)
+        assert len(sessions) == 1, argv
+        assert sessions[0][sessions[0].index("--agent-session-id") + 1] == "chat123"
+        assert len(release_calls(calls)) == 1, argv
+
+
+def test_rejected_dialog_attempt_emits_no_blocked_state(a0lite_factory):
+    a0 = a0lite_factory()
+
+    def reject(call):
+        raise RuntimeError("This command asks something, which it cannot do from outside the session.")
+
+    a0.runtime.before("extensions.input.run")(reject)
+
+    async def scenario():
+        await a0.launch([])
+        try:
+            await a0.runtime.call_async(
+                "extensions.input.run", Box("Resume a chat"), original=lambda box: "chat123"
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("dialog attempt should have been rejected")
+        assert a0.calls == []
+
+        await a0.start()
+        a0.wait_calls(1)
+        assert state_calls(a0.calls) == [("idle", None)]
+        try:
+            await a0.runtime.call_async(
+                "extensions.input.run", Box("Resume a chat"), original=lambda box: "chat123"
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("dialog attempt should have been rejected")
+
+    run(scenario())
+    a0.shutdown(False)
+    calls = a0.calls
+    assert state_calls(calls) == [("idle", None)]
+    assert len(release_calls(calls)) == 1
+
+
+def test_rejected_pre_session_dialog_does_not_claim_or_release_pane(a0lite_factory):
+    a0 = a0lite_factory()
+
+    def reject(call):
+        raise RuntimeError("no dialog from outside the session")
+
+    a0.runtime.before("extensions.input.run")(reject)
+
+    async def scenario():
+        await a0.launch([])
+        try:
+            await a0.runtime.call_async(
+                "extensions.input.run", Box("Trust these folders?"), original=lambda box: None
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("dialog attempt should have been rejected")
+
+    run(scenario())
+    a0.shutdown(False)
+    assert a0.calls == []
+
+
+def test_trust_restart_then_failed_launch_releases_inherited_pane_ownership(a0lite_factory):
+    a0 = a0lite_factory()
+
+    async def scenario():
+        await a0.launch(["resume"])
+        async with a0.dialog("Trust these folders?"):
+            a0.wait_calls(1)
+        a0.wait_calls(2)
+        a0.shutdown(True)
+        a0.chat_end()
+
+    run(scenario())
+    assert release_calls(a0.calls) == []
+
+    restarted = dict(a0.config.started)
+    b = a0lite_factory(env=restarted, startup_env=restarted)
+
+    async def restart_launch_fails():
+        await b.launch(["resume", "badid"])
+
+    run(restart_launch_fails())
+    assert b.calls == []
+    b.shutdown(False)
+    calls = b.calls
+    assert state_calls(calls) == []
+    assert len(release_calls(calls)) == 1
+    assert calls[-1][0][1:3] == ["pane", "release-agent"]
+
+
+def test_nested_process_stays_silent_across_reload_and_trust_restart(a0lite_factory):
+    a0 = a0lite_factory(env=herdr_env(), startup_env=herdr_env(A0LITE_SESSION="parent"))
+
+    async def scenario():
+        await a0.launch([])
+        await a0.start()
+        await a0.work()
+        async with a0.dialog("Trust these folders?"):
+            pass
+        a0.save_chat("chat123")
+        a0.shutdown(True)
+        a0.chat_end()
+
+    run(scenario())
+    assert a0.calls == []
+
+    restarted = dict(a0.config.started)
+    assert "A0LITE_SESSION" not in restarted
+    b = a0lite_factory(env=restarted, startup_env=restarted)
+
+    async def after_reload():
+        await b.launch(["resume", "chat123"])
+        await b.start()
+        await b.work()
+        async with b.dialog("Ignored"):
+            pass
+        b.save_chat("chat123")
+        b.shutdown(True)
+        b.chat_end()
+
+    run(after_reload())
+    assert b.calls == []
+
+    # The marker also survives a second process replacement.
+    restarted_again = dict(b.config.started)
+    c = a0lite_factory(env=restarted_again, startup_env=restarted_again)
+
+    async def after_second_restart():
+        await c.launch([])
+        await c.start()
+        await c.work()
+        c.shutdown(False)
+
+    run(after_second_restart())
+    assert c.calls == []

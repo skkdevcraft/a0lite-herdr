@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 (Reporter delivery core for state and release reports).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Session reports emit `pane report-agent-session` with pane id, source, agent, monotonic `--seq`, `--agent-session-id <chat-id>`, and only include a `--` resume separator plus `[launcher, "resume", "<chat-id>"]` when the resume argv is valid.
 - [ ] Saving a chat during active work never emits an `idle` state report.

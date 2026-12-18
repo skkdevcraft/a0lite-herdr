@@ -5,27 +5,8 @@ import threading
 import time
 from pathlib import Path
 
-from reporter import AGENT, SOURCE, Reporter, resume_argv
-
-
-def herdr_env(**overrides):
-    environment = {
-        "HERDR_ENV": "1",
-        "HERDR_PANE_ID": "w1:p1",
-        "HERDR_BIN_PATH": "/usr/bin/herdr",
-    }
-    environment.update(overrides)
-    return environment
-
-
-class RecordingRunner:
-    def __init__(self):
-        self.calls = []
-        self.lock = threading.Lock()
-
-    def __call__(self, argv, timeout):
-        with self.lock:
-            self.calls.append((list(argv), timeout))
+from reporter import AGENT, CLAIMED_ENV, NESTED_ENV, SOURCE, Reporter, resume_argv
+from support import RecordingRunner, herdr_env
 
 
 def test_reporter_is_silent_without_complete_herdr_environment():
@@ -70,10 +51,10 @@ def test_state_reports_exact_herdr_command_and_omits_empty_message():
                 SOURCE,
                 "--agent",
                 AGENT,
-                "--state",
-                "working",
                 "--seq",
                 "1000000000",
+                "--state",
+                "working",
             ],
             2.0,
         ),
@@ -87,10 +68,10 @@ def test_state_reports_exact_herdr_command_and_omits_empty_message():
                 SOURCE,
                 "--agent",
                 AGENT,
-                "--state",
-                "idle",
                 "--seq",
                 "1000000001",
+                "--state",
+                "idle",
             ],
             2.0,
         ),
@@ -104,10 +85,10 @@ def test_state_reports_exact_herdr_command_and_omits_empty_message():
                 SOURCE,
                 "--agent",
                 AGENT,
-                "--state",
-                "blocked",
                 "--seq",
                 "1000000002",
+                "--state",
+                "blocked",
                 "--message",
                 "Trust these folders?",
             ],
@@ -123,10 +104,10 @@ def test_state_reports_exact_herdr_command_and_omits_empty_message():
                 SOURCE,
                 "--agent",
                 AGENT,
-                "--state",
-                "blocked",
                 "--seq",
                 "1000000003",
+                "--state",
+                "blocked",
             ],
             2.0,
         ),
@@ -510,10 +491,16 @@ def test_coalescing_preserves_order_of_session_and_release_reports():
 
     assert [report_kind(argv) for argv in calls] == [
         "session:chat1",
-        "session:chat2",
         "state:blocked",
+        "session:chat2",
         "release",
     ]
+    assert_sequences_strictly_increase(calls)
+
+
+def assert_sequences_strictly_increase(calls):
+    seqs = [int(argv[argv.index("--seq") + 1]) for argv in calls]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs), seqs
 
 
 def test_sequence_is_shared_and_strictly_increases_at_the_same_timestamp():
@@ -630,11 +617,81 @@ def test_close_is_bounded_when_the_worker_is_stuck():
     reporter = Reporter(env=herdr_env(), runner=runner)
     reporter.state("working")
     assert entered.wait(1)
+    timeout = 0.5
     start = time.monotonic()
-    reporter.close(timeout=0.2)
+    reporter.close(timeout=timeout)
     elapsed = time.monotonic() - start
-    assert elapsed < 2
+    assert elapsed < timeout * 1.7, elapsed
     assert [report_kind(argv) for argv in calls] == ["state:working"]
     unblock.set()
     assert reporter.flush(2) is True
     assert [report_kind(argv) for argv in calls] == ["state:working", "release"]
+
+
+def test_pending_state_coalesces_in_place_before_session_reports():
+    entered = threading.Event()
+    unblock = threading.Event()
+    calls = []
+    lock = threading.Lock()
+    first = True
+
+    def runner(argv, timeout):
+        nonlocal first
+        with lock:
+            calls.append(list(argv))
+            is_first = first
+            first = False
+        if is_first:
+            entered.set()
+            assert unblock.wait(2)
+
+    reporter = Reporter(env=herdr_env(), runner=runner, clock=lambda: 7_000_000_000)
+    reporter.state("working")
+    assert entered.wait(1)
+    reporter.state("idle")
+    reporter.session("chat1", "a0lite")
+    reporter.state("blocked", "Waiting")
+    unblock.set()
+    assert reporter.flush(2) is True
+
+    assert [report_kind(argv) for argv in calls] == [
+        "state:working",
+        "state:blocked",
+        "session:chat1",
+    ]
+    assert_sequences_strictly_increase(calls)
+
+
+def test_invalid_state_is_not_reported():
+    runner = RecordingRunner()
+    reporter = Reporter(env=herdr_env(), runner=runner)
+    assert reporter.state("unknown") is False
+    assert reporter.session("chat1", "a0lite") is True
+    assert reporter.flush(2) is True
+    assert [report_kind(argv) for argv, _ in runner.calls] == ["session:chat1"]
+
+
+def test_startup_nested_marker_disables_reporter_after_process_replacement():
+    runner = RecordingRunner()
+    reporter = Reporter(
+        env=herdr_env(),
+        startup_env=herdr_env(**{NESTED_ENV: "1"}),
+        runner=runner,
+    )
+    assert reporter.enabled is False
+    assert reporter.nested is True
+    assert reporter.state("working") is False
+    assert reporter.release() is False
+    assert runner.calls == []
+
+
+def test_carried_claim_marker_is_reported_for_restart_continuation():
+    runner = RecordingRunner()
+    reporter = Reporter(
+        env=herdr_env(),
+        startup_env=herdr_env(**{CLAIMED_ENV: "1"}),
+        runner=runner,
+    )
+    assert reporter.enabled is True
+    assert reporter.carried_claim is True
+    assert reporter.nested is False

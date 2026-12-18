@@ -8,6 +8,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Literal
 
 SOURCE = "custom:a0lite-herdr"
 AGENT = "a0lite"
@@ -16,6 +18,12 @@ FLUSH_TIMEOUT = 2.5
 MAX_RESUME_ARGS = 64
 MAX_RESUME_BYTES = 8192
 LAUNCHERS = frozenset({"a0lite", "a0"})
+VALID_STATES = frozenset({"working", "idle", "blocked"})
+State = Literal["working", "idle", "blocked"]
+
+# Process-replacement markers carried through A0 Lite's config.started environment.
+CLAIMED_ENV = "A0LITE_HERDR_CLAIMED"
+NESTED_ENV = "A0LITE_HERDR_NESTED"
 
 
 def valid_session_id(session_id: object) -> bool:
@@ -33,6 +41,8 @@ def _control_character(char: str) -> bool:
 
 
 def _safe_resume_argv(argv: list[str]) -> bool:
+    # Full Herdr resume-argv contract. The launcher and session-id validators already
+    # constrain the current values; keeping this check guards future callers.
     if not argv or len(argv) > MAX_RESUME_ARGS:
         return False
     if any("'" in arg or any(_control_character(char) for char in arg) for arg in argv):
@@ -53,8 +63,8 @@ def resume_argv(launcher: str | None, session_id: str) -> list[str] | None:
     return argv if _safe_resume_argv(argv) else None
 
 
-def _read_process_startup_env() -> Mapping[str, str]:
-    """Recover the environment the process started with, falling back to the live one."""
+def _startup_or_live_environment() -> Mapping[str, str]:
+    """The process's startup environment on Linux, otherwise the current live environment."""
     if sys.platform.startswith("linux"):
         try:
             with open("/proc/self/environ", "rb") as file:
@@ -81,12 +91,10 @@ def _subprocess_runner(argv: list[str], timeout: float) -> None:
     )
 
 
-class _Command:
-    __slots__ = ("kind", "argv")
-
-    def __init__(self, kind: str, argv: list[str]) -> None:
-        self.kind = kind
-        self.argv = argv
+@dataclass
+class _PendingReport:
+    build: Callable[[int], list[str]]
+    coalesce: bool = False
 
 
 class Reporter:
@@ -105,9 +113,11 @@ class Reporter:
         elif env is not None:
             initial_environment = env
         else:
-            initial_environment = _read_process_startup_env()
-        self._enabled = (
-            "A0LITE_SESSION" not in initial_environment
+            initial_environment = _startup_or_live_environment()
+        self.nested = "A0LITE_SESSION" in initial_environment or NESTED_ENV in initial_environment
+        self.carried_claim = bool(initial_environment.get(CLAIMED_ENV))
+        self.enabled = (
+            not self.nested
             and environment.get("HERDR_ENV") == "1"
             and bool(environment.get("HERDR_PANE_ID"))
             and bool(environment.get("HERDR_BIN_PATH"))
@@ -117,7 +127,7 @@ class Reporter:
         self._runner = _subprocess_runner if runner is None else runner
         self._clock = time.time_ns if clock is None else clock
         self._seq = 0
-        self._queue: list[_Command] = []
+        self._queue: list[_PendingReport] = []
         self._busy = False
         self._thread: threading.Thread | None = None
         self._condition = threading.Condition()
@@ -126,14 +136,34 @@ class Reporter:
         self._seq = max(self._seq + 1, int(self._clock()))
         return self._seq
 
-    def _enqueue(self, kind: str, build: Callable[[int], list[str]]) -> None:
-        if not self._enabled:
-            return
+    def _command(self, operation: str, seq: int, *args: str) -> list[str]:
+        return [
+            "pane",
+            operation,
+            self._pane,
+            "--source",
+            SOURCE,
+            "--agent",
+            AGENT,
+            "--seq",
+            str(seq),
+            *args,
+        ]
+
+    def _enqueue(self, build: Callable[[int], list[str]], *, coalesce: bool = False) -> bool:
+        if not self.enabled:
+            return False
+        report = _PendingReport(build, coalesce)
         with self._condition:
-            if kind == "state":
-                self._queue = [command for command in self._queue if command.kind != "state"]
-            seq = self._next_seq_locked()
-            self._queue.append(_Command(kind, [self._bin, *build(seq)]))
+            if coalesce:
+                for index, pending in enumerate(self._queue):
+                    if pending.coalesce:
+                        self._queue[index] = report
+                        break
+                else:
+                    self._queue.append(report)
+            else:
+                self._queue.append(report)
             if self._thread is None:
                 self._thread = threading.Thread(
                     target=self._worker,
@@ -142,16 +172,19 @@ class Reporter:
                 )
                 self._thread.start()
             self._condition.notify()
+        return True
 
     def _worker(self) -> None:
         while True:
             with self._condition:
                 while not self._queue:
                     self._condition.wait()
-                command = self._queue.pop(0)
+                report = self._queue.pop(0)
+                seq = self._next_seq_locked()
                 self._busy = True
             try:
-                self._runner(command.argv, RUN_TIMEOUT)
+                argv = [self._bin, *report.build(seq)]
+                self._runner(argv, RUN_TIMEOUT)
             except Exception:
                 pass  # never break the agent
             finally:
@@ -159,78 +192,42 @@ class Reporter:
                     self._busy = False
                     self._condition.notify_all()
 
-    def state(self, state: str, message: str | None = None) -> None:
+    def state(self, state: State, message: str | None = None) -> bool:
         """Report agent state: 'working', 'idle', or 'blocked'."""
+        if state not in VALID_STATES:
+            return False
 
         def build(seq: int) -> list[str]:
-            args = [
-                "pane",
-                "report-agent",
-                self._pane,
-                "--source",
-                SOURCE,
-                "--agent",
-                AGENT,
-                "--state",
-                state,
-                "--seq",
-                str(seq),
-            ]
+            args = ["--state", state]
             if message:
                 args += ["--message", message]
-            return args
+            return self._command("report-agent", seq, *args)
 
-        self._enqueue("state", build)
+        return self._enqueue(build, coalesce=True)
 
-    def session(self, session_id: str, launcher: str | None = None) -> None:
+    def session(self, session_id: str, launcher: str | None = None) -> bool:
         """Report the saved chat, with a resume command when the launcher is safe."""
         if not valid_session_id(session_id):
-            return
+            return False
+        argv = resume_argv(launcher, session_id)
 
         def build(seq: int) -> list[str]:
-            args = [
-                "pane",
-                "report-agent-session",
-                self._pane,
-                "--source",
-                SOURCE,
-                "--agent",
-                AGENT,
-                "--seq",
-                str(seq),
-                "--agent-session-id",
-                session_id,
-            ]
-            argv = resume_argv(launcher, session_id)
+            args = ["--agent-session-id", session_id]
             if argv is not None:
                 args += ["--", *argv]
-            return args
+            return self._command("report-agent-session", seq, *args)
 
-        self._enqueue("session", build)
+        return self._enqueue(build)
 
-    def release(self) -> None:
+    def release(self) -> bool:
         """Release pane ownership on exit."""
 
         def build(seq: int) -> list[str]:
-            return [
-                "pane",
-                "release-agent",
-                self._pane,
-                "--source",
-                SOURCE,
-                "--agent",
-                AGENT,
-                "--seq",
-                str(seq),
-            ]
+            return self._command("release-agent", seq)
 
-        self._enqueue("release", build)
+        return self._enqueue(build)
 
-    def flush(self, timeout: float = FLUSH_TIMEOUT) -> bool:
-        """Wait, bounded by timeout, for queued reports to be delivered."""
-        if not self._enabled:
-            return True
-        deadline = time.monotonic() + max(0.0, timeout)
+    def _wait_for_idle(self, deadline: float) -> bool:
         with self._condition:
             while self._queue or self._busy:
                 remaining = deadline - time.monotonic()
@@ -239,10 +236,17 @@ class Reporter:
                 self._condition.wait(remaining)
             return True
 
+    def flush(self, timeout: float = FLUSH_TIMEOUT) -> bool:
+        """Wait, bounded by timeout, for queued reports to be delivered."""
+        if not self.enabled:
+            return True
+        return self._wait_for_idle(time.monotonic() + max(0.0, timeout))
+
     def close(self, timeout: float = FLUSH_TIMEOUT) -> None:
-        """Flush queued reports within a bounded window, then release the pane."""
-        if not self._enabled:
+        """Flush queued reports and release within one bounded window."""
+        if not self.enabled:
             return
-        self.flush(timeout)
+        deadline = time.monotonic() + max(0.0, timeout)
+        self._wait_for_idle(deadline)
         self.release()
-        self.flush(max(0.0, min(timeout, RUN_TIMEOUT)))
+        self._wait_for_idle(deadline)

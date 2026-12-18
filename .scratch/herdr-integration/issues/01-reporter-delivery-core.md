@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Reporter is silent unless `HERDR_ENV=1`, a pane id, and a Herdr binary path are present, and all reporting failures are ignored without slowing or breaking the caller.
 - [ ] State reports emit `pane report-agent` with pane id, `--source custom:a0lite-herdr`, `--agent a0lite`, `--state working|idle|blocked`, monotonic `--seq`, and optional `--message` omitted when empty.
